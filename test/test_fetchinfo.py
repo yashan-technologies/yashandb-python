@@ -383,6 +383,52 @@ class TestCase(test_base.TestBaseCase):
             # If VECTOR type is not supported, skip the test
             self.skipTest("VECTOR type not supported: " + str(e))
 
+    def test_fetch002_negative_index_bounds(self):
+        """FETCH-002: out-of-range negative indices must raise IndexError."""
+        self.cursor.execute("select 1 as x from dual")
+        d = self.cursor.description[0]
+        self.assertEqual(d[0], d[-7])      # name
+        self.assertEqual(d[6], d[-1])      # null_ok (last item)
+        for idx in (7, -8, -14):
+            with self.assertRaises(IndexError):
+                d[idx]
+
+    def test_fetch001_nclob_precision_scale_none(self):
+        """FETCH-001: NCLOB column passthrough - precision is None, scale == 127.
+
+        Uses a real table column: expressions and columns get different
+        descriptors from the server, and only the column form matches the
+        contract asserted by oracle_test::test_1913.
+        """
+        if not hasattr(self, "connection"):
+            self.skipTest("no connection")
+        cur = self.connection.cursor()
+        cur.execute(self.dropTable("qc_fetch001"))
+        cur.execute(self.createTable("qc_fetch001", "nc nclob, n number(10,2)"))
+        cur.execute("select nc, n from qc_fetch001")
+        d = cur.description
+        # NCLOB column keeps the server-described scale (oracle_test expects 127)
+        self.assertIsNone(d[0].precision)
+        self.assertEqual(d[0].scale, 127)
+        # numeric precision/scale still pass through unchanged
+        self.assertEqual(d[1].precision, 10)
+        self.assertEqual(d[1].scale, 2)
+        cur.execute(self.dropTable("qc_fetch001"))
+
+    def test_fetch001_interval_timestamp_precision_scale(self):
+        """FETCH-001: INTERVAL passthrough precision=2/scale=6; TIMESTAMP 6/None
+        (contract previously only covered by oracle_test)."""
+        cur = self.connection.cursor()
+        cur.execute(self.dropTable("qc_fetch_iv"))
+        cur.execute(self.createTable("qc_fetch_iv", "iv interval day to second, ts timestamp"))
+        cur.execute("select iv, ts from qc_fetch_iv")
+        d = cur.description
+        self.assertEqual(d[0].precision, 2)
+        self.assertEqual(d[0].scale, 6)
+        self.assertEqual(d[1].precision, 6)
+        self.assertIsNone(d[1].scale)
+        cur.execute(self.dropTable("qc_fetch_iv"))
+
 
 if __name__ == "__main__":
     test_base.run_test_cases()

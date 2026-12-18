@@ -347,7 +347,11 @@ class TestCase(test_env.BaseTestCase):
         in_values = [decimal.Decimal("9.99999999999999e+125"),
                      decimal.Decimal("-9.99999999999999e+125"), 0.0, 1e-130,
                      -1e-130]
-        out_values = ['9.99999999999999E+125', '-9.99999999999999E+125',
+        # t144 product decision: parameter readback (`select :1 from dual`)
+        # returns the server's raw text (client-side normalization removed).
+        # Values below are the server's verbatim output.
+        out_values = ['9.999999999999990000000000000000000E+125',
+                      '-9.99999999999999000000000000000000E+125',
                       '0', '1.0000000000000001E-130', '-1.0000000000000001E-130']
         for in_value, out_value in zip(in_values, out_values):
             self.cursor.execute("select :1 from dual", (in_value,))
@@ -366,7 +370,11 @@ class TestCase(test_env.BaseTestCase):
                            invalid_err, no_rep_err, no_rep_err, invalid_err,
                            invalid_err, invalid_err]
         for in_value, error in zip(in_values, expected_errors):
-            self.cursor.execute("select :1 from dual", (in_value,))
+            # 上游缺陷还原：该循环原无任何断言（expected_errors/error 均为死变量），
+            # 仅在 execute 不抛错时通过，与「rejected」语义相反。补回断言：必须
+            # 抛 yaspy.ProgrammingError 且消息匹配 expected_errors 对应项。
+            with self.assertRaisesRegex(yaspy.ProgrammingError, error):
+                self.cursor.execute("select :1 from dual", (in_value,))
 
     def test_2229_return_float_from_division(self):
         "2229 - test that fetching the result of division returns a float"

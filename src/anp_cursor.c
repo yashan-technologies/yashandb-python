@@ -8,6 +8,13 @@
 
 static int anpCursorInit(AnpCursor* cursor, PyObject* arguments, PyObject* keywordArgs)
 {
+    /* LIF-002: reject repeated __init__ (would leave the previous cursor in
+     * connection->openCursors dangling). */
+    if (cursor->connection != NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor already initialized");
+        return -1;
+    }
+
     static char*   keywords[] = {"connection", "scrollable", NULL};
     PyObject*      scrollObject;
     AnpConnection* connection;
@@ -164,6 +171,9 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
     PyDict_SetItemString(kwargs, "internal_size", internal_size_obj);
     Py_DECREF(internal_size_obj);
     
+    /* R2 (t160): revert t157's precision/scale restriction - oracle_test expects
+     * per-type passthrough (NCLOB scale=127, INTERVAL 2/6, NUMBER 9/0, ...).
+     * desc={0} zero-init is retained. */
     PyObject* precision_obj;
     if (desc->precision != 255) {
         precision_obj = PyLong_FromLong(desc->precision);
@@ -198,7 +208,7 @@ static void anpCursorItemDescriptionSetRegularAttrs(PyObject* kwargs, YapiColumn
 
 static PyObject* anpCursorItemDescription(AnpCursor* cursor, uint32_t pos)
 {
-    YapiColumnDesc desc;
+    YapiColumnDesc desc = {0};  /* FETCH-001: zero-init so unused fields are not garbage */
     if (yapiDescribeCol2(cursor->hStmt, pos, &desc) != YAPI_SUCCESS) {
         return NULL;
     }
@@ -315,6 +325,33 @@ static PyObject* anpCursorGetDescription(AnpCursor* cursor, void* unused)
     return results;
 }
 
+/* CUR-009: classify a YapiType into one bind family, so cross-family mixing
+ * (numeric / text / binary / time) is rejected instead of silently corrupting
+ * the packed or fixed-slot buffer. 0 = unknown. */
+static int anpTypeFamilyOf(YapiType type)
+{
+    if (anpVarIsNativeNumericType(type) || type == YAPI_TYPE_NUMBER ||
+        type == YAPI_TYPE_NUMBER_FLOAT || type == YAPI_TYPE_BOOL ||
+        type == YAPI_TYPE_INTEGER || type == YAPI_TYPE_BIGINT) {
+        return 1;  /* numeric (bool is bound as int32 1/0) */
+    }
+    switch (type) {
+        case YAPI_TYPE_CHAR: case YAPI_TYPE_VARCHAR:
+        case YAPI_TYPE_NCHAR: case YAPI_TYPE_NVARCHAR:
+        case YAPI_TYPE_CLOB: case YAPI_TYPE_NCLOB:
+        case YAPI_TYPE_JSON: case YAPI_TYPE_ROWID: case YAPI_TYPE_BIT:
+            return 2;  /* text */
+        case YAPI_TYPE_BINARY:
+            return 3;  /* binary */
+        case YAPI_TYPE_DATE: case YAPI_TYPE_TIMESTAMP:
+        case YAPI_TYPE_SHORTTIME: case YAPI_TYPE_DS_INTERVAL:
+        case YAPI_TYPE_YM_INTERVAL:
+            return 4;  /* time */
+        default:
+            return 0;
+    }
+}
+
 static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned numElements, unsigned arrayPos,
     PyObject* value, AnpVar* oldVar, AnpVar** newVar)
 {
@@ -322,6 +359,10 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
     *newVar = NULL;
 
     bool isValueVar = anpCheckVar(value);
+    if (isValueVar && ((AnpVar*)value)->elements < numElements) {
+        PyErr_SetString(PyExc_ValueError, "input Var arraysize is smaller than batch size");
+        return YAPI_ERROR;
+    }
 
     if (oldVar != NULL) {
         if (isValueVar) {
@@ -401,7 +442,13 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
             needCreateVar = true;
         }
 
-        if (!oldIsLob && (oldVar->bufferSize < bindCostSize * numElements)) {
+        size_t totalCost = (size_t)bindCostSize * (size_t)numElements;
+        if (!oldIsLob && totalCost > (size_t)INT32_MAX) {
+            anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "bind buffer size overflow");
+            return YAPI_ERROR;
+        }
+        if (!oldIsLob && ((size_t)oldVar->bufferSize < totalCost)) {
             needCreateVar = true;
         }
 
@@ -445,14 +492,17 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                         default:
                             anpRaiseExceptionFromString(anpNotSupportedException,
                                 "cannot promote a non-numeric batch value");
+                            Py_CLEAR(*newVar);
                             return YAPI_ERROR;
                     }
                     if (previousValue == NULL) {
+                        Py_CLEAR(*newVar);
                         return YAPI_ERROR;
                     }
                     int result = anpVarSetValue(cursor->connection->hConn, *newVar, j, previousValue);
                     Py_DECREF(previousValue);
                     if (result < 0) {
+                        Py_CLEAR(*newVar);
                         return YAPI_ERROR;
                     }
                 }
@@ -467,26 +517,49 @@ static YapiResult anpCursorSetBindVariableHelper(AnpCursor* cursor, unsigned num
                     (*newVar)->dataOffset = oldVar->dataOffset;
                 }
             } else if (!reencodeNumericRows && !oldIsLob) {
-                // char/varchar -> clob or binary -> blob rebuild: rewrite the
-                // already-bound rows into the new LOB var's fixed locator slots,
-                // otherwise those rows are lost across the type switch.
-                bool srcHasTerm = ((*newVar)->transType == YAPI_TYPE_CLOB ||
-                                   (*newVar)->transType == YAPI_TYPE_NCLOB);
-                uint32_t srcOff = 0;
-                for (uint32_t j = 0; j < arrayPos; j++) {
-                    int32_t len = oldVar->indicator[j];
-                    if (len < 0) {
-                        continue;  // NULL occupies no byte in the old char buffer
+                // CUR-008: migrate already-bound rows into the new LOB var. The
+                // old var's layout depends on its own dbType (not the new type):
+                //   - text types (CHAR/VARCHAR/NCHAR/NVARCHAR/ROWID/BIT/...):
+                //     packed bytes with a '\0' terminator per row;
+                //   - BINARY: packed bytes, no terminator;
+                //   - fixed-slot numeric/bool: read value via anpVarToPython.
+                // The old code assumed text layout for everything and took the
+                // terminator flag from the NEW type, causing OOB reads (bool/x)
+                // and step drift (binary /* -> "\0xx").
+                /* F-4/CUR-011: only UTF-8 packed text is '\0' terminated. NCHAR/NVARCHAR are
+                 * UTF-16LE packed (no terminator) and migrate byte-for-byte via
+                 * indicator; DATE/TIME/INTERVAL are fixed-slot and cannot migrate. */
+                bool oldIsText = (oldVar->dbType == YAPI_TYPE_CHAR || oldVar->dbType == YAPI_TYPE_VARCHAR ||
+                                  oldVar->dbType == YAPI_TYPE_ROWID || oldVar->dbType == YAPI_TYPE_BIT);
+                bool oldIsNationalText = (oldVar->dbType == YAPI_TYPE_NCHAR || oldVar->dbType == YAPI_TYPE_NVARCHAR);
+                bool oldIsBinary = (oldVar->dbType == YAPI_TYPE_BINARY);
+                if (oldIsText || oldIsBinary || oldIsNationalText) {
+                    bool srcHasTerm = oldIsText;  // only UTF-8 text; NCHAR/NVARCHAR and BINARY are raw
+                    uint32_t srcOff = 0;
+                    for (uint32_t j = 0; j < arrayPos; j++) {
+                        int32_t len = oldVar->indicator[j];
+                        if (len < 0) {
+                            continue;  // NULL occupies no byte in the old packed buffer
+                        }
+                        if (yapiLobWrite(cursor->connection->hConn,
+                                         *(YapiLobLocator**)((*newVar)->data + j * sizeof(YapiLobLocator*)),
+                                         NULL, (uint8_t*)(oldVar->data + srcOff), (uint64_t)len) != YAPI_SUCCESS) {
+                            Py_CLEAR(*newVar);
+                            return YAPI_ERROR;
+                        }
+                        srcOff += (uint32_t)len;
+                        if (srcHasTerm) {
+                            srcOff += 1;
+                        }
                     }
-                    if (yapiLobWrite(cursor->connection->hConn,
-                                     *(YapiLobLocator**)((*newVar)->data + j * sizeof(YapiLobLocator*)),
-                                     NULL, (uint8_t*)(oldVar->data + srcOff), (uint64_t)len) != YAPI_SUCCESS) {
-                        return YAPI_ERROR;
-                    }
-                    srcOff += (uint32_t)len;
-                    if (srcHasTerm) {
-                        srcOff += 1;  // char/varchar packed an extra '\0' per row
-                    }
+                } else {
+                    // Fixed-slot numeric/bool/date/time/interval rows: their
+                    // packed-value form is non-text, and writing them into a LOB
+                    // would corrupt (or crash) the write. Fail fast.
+                    anpRaiseExceptionFromString(anpNotSupportedException,
+                        "cannot switch to LOB after binding non-text values");
+                    Py_CLEAR(*newVar);
+                    return YAPI_ERROR;
                 }
             }
             varToSet = *newVar;
@@ -529,6 +602,13 @@ YapiResult anpCursorSetBindByPos(AnpCursor* cursor, PyObject* parameters, unsign
     // check if sql param count
     if (cursor->sqlParamCnt < numParams) {
         anpRaiseExceptionFromString(anpProgrammingErrorException, "too many bind parameters");
+        return YAPI_ERROR;
+    }
+    if (numParams < cursor->sqlParamCnt) {
+        char message[128];
+        snprintf(message, sizeof(message),
+                 "expecting %d bind parameters, got %u", cursor->sqlParamCnt, numParams);
+        anpRaiseExceptionFromString(anpProgrammingErrorException, message);
         return YAPI_ERROR;
     }
 
@@ -774,7 +854,7 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
         anpGetColumnSize(&queryInfo, &size, maxCharsetRatio);
 
         VarAssist assist = {.numElements = cursor->fetchArraySize, .type = queryInfo.type,
-            .size = size, .isArray = false, .bindIn = false};
+            .size = size, .isArray = false, .bindIn = false, .isQueryColumn = true};
         AnpVar* var = anpNewVar(cursor, &assist);
         if (var == NULL) {
             return -1;
@@ -796,43 +876,12 @@ static int anpCursorPerformDefine(AnpCursor* cursor, uint32_t numQueryColumns)
 
 static int anpTryReleaseLobLoc(AnpCursor* cursor)
 {
-    if (!cursor->bindVariables) {
-        return YAPI_SUCCESS;
-    }
-
-    AnpVar*  bindVar;
-    if (PyList_Check(cursor->bindVariables)) {
-        uint32_t bindNum = (uint32_t)PyList_GET_SIZE(cursor->bindVariables);
-        for (uint32_t i = 0; i < bindNum; i++) {
-            bindVar = (AnpVar*)PyList_GET_ITEM(cursor->bindVariables, i);
-            if (!anpVarIsLobType(bindVar)) {
-                continue;
-            }
-            for (uint32_t i = 0; i < bindVar->elements; i++) {
-                if (yapiLobFreeTemporary(cursor->connection->hConn,
-                                         *(YapiLobLocator**)(bindVar->data + i * sizeof(YapiLobLocator*))) !=
-                    YAPI_SUCCESS) {
-                    return anpRaiseAndReturnIntException();
-                }
-            }
-        }
-    } else if (PyDict_Check(cursor->bindVariables)) {
-        PyObject * key, *var;
-        Py_ssize_t pos = 0;
-        while (PyDict_Next(cursor->bindVariables, &pos, &key, &var)) {
-            bindVar = (AnpVar*)var;
-            if (!anpVarIsLobType(bindVar)) {
-                continue;
-            }
-            for (uint32_t i = 0; i < bindVar->elements; i++) {
-                if (yapiLobFreeTemporary(cursor->connection->hConn,
-                                         *(YapiLobLocator**)(bindVar->data + i * sizeof(YapiLobLocator*))) !=
-                    YAPI_SUCCESS) {
-                    return anpRaiseAndReturnIntException();
-                }
-            }
-        }
-    }
+    /* Temporary LOBs now live for the whole var lifecycle (released in
+     * anpVarFree / anpVar.free()). Do NOT free them here after execute/
+     * executemany - the bound var may still be read via getvalue(), and
+     * freeing the locator early leaves a dangling locator (use-after-free,
+     * VAR-005). */
+    (void)cursor;
     return 0;
 }
 
@@ -968,6 +1017,11 @@ static PyObject* yaspyCursorVar(AnpCursor* cursor, PyObject* args, PyObject* key
     }
     VarAssist assist = {.numElements = arraySize, .type = dbType, .size = size, .isArray = false, .bindIn = false};
     AnpVar *var = anpNewVar(cursor, &assist);
+    if (var == NULL) {
+        // VAR-013: anpNewVar returns NULL on failure (e.g. LOB descriptor alloc);
+        // propagate the exception, do not dereference var.
+        return NULL;
+    }
     var->bindDir = YAPI_PARAM_OUTPUT;
     if (dbType == YAPI_TYPE_NCHAR || dbType == YAPI_TYPE_NVARCHAR || dbType == YAPI_TYPE_JSON ||
         dbType == YAPI_TYPE_NUMBER || dbType == YAPI_TYPE_YM_INTERVAL || dbType == YAPI_TYPE_ROWID ||
@@ -1017,27 +1071,26 @@ static void resetBindAnpVars(AnpCursor* cursor)
 static int anpCursorValidateBatchBindValue(PyObject *types, PyObject *key,
                                             PyObject *value)
 {
-    int family = 0;  /* 1 = numeric, 2 = text */
+    int family = 0;  /* 1 = numeric, 2 = text, 3 = binary, 4 = time */
     if (value == Py_None) {
         return 0;
     }
     if (anpCheckVar(value)) {
-        YapiType type = ((AnpVar*)value)->dbType;
-        if (anpVarIsNativeNumericType(type) || type == YAPI_TYPE_NUMBER ||
-            type == YAPI_TYPE_NUMBER_FLOAT) {
-            family = 1;
-        } else if (type == YAPI_TYPE_CHAR || type == YAPI_TYPE_VARCHAR ||
-                   type == YAPI_TYPE_NCHAR || type == YAPI_TYPE_NVARCHAR ||
-                   type == YAPI_TYPE_CLOB || type == YAPI_TYPE_NCLOB ||
-                   type == YAPI_TYPE_JSON) {
-            family = 2;
-        }
+        family = anpTypeFamilyOf(((AnpVar*)value)->dbType);
     } else if (PyUnicode_Check(value)) {
         family = 2;
-    } else if (!PyBool_Check(value) &&
-               (PyLong_Check(value) || PyFloat_Check(value) ||
-                (anpPyTypeDecimal != NULL &&
-                 PyObject_TypeCheck(value, anpPyTypeDecimal)))) {
+    } else if (PyBool_Check(value)) {
+        family = 1;
+    } else if (PyBytes_Check(value) || PyByteArray_Check(value)) {
+        family = 3;
+    } else if ((anpPyTypeDateTime != NULL && PyObject_TypeCheck(value, anpPyTypeDateTime)) ||
+               (anpPyTypeDate != NULL && PyObject_TypeCheck(value, anpPyTypeDate)) ||
+               (anpPyTypeTime != NULL && PyObject_TypeCheck(value, anpPyTypeTime)) ||
+               (anpPyTypeTimeDelta != NULL && PyObject_TypeCheck(value, anpPyTypeTimeDelta))) {
+        family = 4;
+    } else if (PyLong_Check(value) || PyFloat_Check(value) ||
+               (anpPyTypeDecimal != NULL &&
+                PyObject_TypeCheck(value, anpPyTypeDecimal))) {
         family = 1;
     }
     if (family == 0) {
@@ -1129,8 +1182,9 @@ static int anpInternalPrepare(AnpCursor* cursor, PyObject *sqlStr, PyObject* exe
     }
     if (sqlStr == cursor->statment && !cursor->isFail) {
         sqlStr = cursor->statment;
-        if (execArgs && ((PySequence_Check(cursor->bindVariables) ^ PySequence_Check(execArgs)) ||
-                         (PyDict_Check(cursor->bindVariables) ^ PyDict_Check(execArgs)))) {
+        if (execArgs && (!cursor->bindVariables ||
+                         ((PySequence_Check(cursor->bindVariables) ^ PySequence_Check(execArgs)) ||
+                          (PyDict_Check(cursor->bindVariables) ^ PyDict_Check(execArgs))))) {
             Py_CLEAR(cursor->bindVariables);
         }
         return 0;
@@ -1169,7 +1223,34 @@ static int anpInternalPrepare(AnpCursor* cursor, PyObject *sqlStr, PyObject* exe
     return 0;
 }
 
+static PyObject* anpCursorExecuteInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs);
+
 static PyObject* anpCursorExecute(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
+{
+    PyObject* result;
+    /* GIL-001: reject concurrent use of the same cursor. */
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is already executing");
+        return NULL;
+    }
+    cursor->busy = 1;
+    /* GIL-002/003: serialize the connection's round-trip so two cursors on one
+     * connection (or a concurrent close) cannot interleave inside the no-GIL
+     * yapi window. */
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    result = anpCursorExecuteInner(cursor, args, keywordArgs);
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
+    cursor->busy = 0;
+    return result;
+}
+
+static PyObject* anpCursorExecuteInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
 {
     PyObject *sqlStr, *execArgs;
     int16_t  numQueryColumns;
@@ -1216,6 +1297,16 @@ static PyObject* anpCursorExecute(AnpCursor* cursor, PyObject* args, PyObject* k
     if (execArgs && anpCursorSetBindVariables(cursor, execArgs, 1, 0) < 0) {
         cursor->isFail = 1;
         return PyErr_Occurred() ? NULL : anpRaiseAndReturnNullException();
+    }
+
+    /* CUR-006: a previous executemany left YAPI_ATTR_PARAMSET_SIZE > 1; single
+     * execute must reset it to 1 so it only runs one parameter set (and never
+     * replays stale rows of the previous batch). */
+    {
+        uint32_t paramSetSize = 1;
+        if (yapiSetStmtAttr(cursor->hStmt, YAPI_ATTR_PARAMSET_SIZE, &paramSetSize, sizeof(uint32_t)) != YAPI_SUCCESS) {
+            return anpRaiseAndReturnNullException();  /* F-3: not a bare NULL */
+        }
     }
 
     if (anpCursorPerformBind(cursor) != YAPI_SUCCESS) {
@@ -1267,6 +1358,18 @@ static PyObject* anpCursorClose(AnpCursor* cursor, PyObject* args)
     if (!anpCursorIsOpen(cursor)) {
         return NULL;
     }
+    /* F-2/GIL-004: reject a concurrent close while execute is in flight, and
+     * serialize the hStmt release with the connection lock so it never frees a
+     * statement that an execute (inside its no-GIL window) is still using. */
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is executing");
+        return NULL;
+    }
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);
+        Py_END_ALLOW_THREADS
+    }
 
     anpConnectionUnregisterCursor(cursor->connection, cursor);
     if (cursor->hStmt != NULL) {
@@ -1274,6 +1377,11 @@ static PyObject* anpCursorClose(AnpCursor* cursor, PyObject* args)
         cursor->hStmt = NULL;
     }
     cursor->isOpen = false;
+    cursor->rowCount = (uint64_t)-1;  // DB-API: rowcount is -1 after close (unknown)
+
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
     Py_RETURN_NONE;
 }
 
@@ -1349,34 +1457,80 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
         return NULL;
     }
 
-    uint32_t paramCnt = 0;
+    // CUR-004: whitelist the procedure name before embedding it in SQL.
+    for (const char* p = procName; *p != '\0'; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+              (*p >= '0' && *p <= '9') || *p == '_' || *p == '.' || *p == '$' || *p == '#')) {
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc procedure name contains invalid characters");
+        }
+    }
+
+    Py_ssize_t paramCount = 0;
     if (params) {
+        if (PyUnicode_Check(params) || PyBytes_Check(params)) {
+            // F2: a str/bytes is also a sequence; reject it explicitly so the
+            // caller gets ProgrammingError instead of a misleading server error.
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc parameters must be a sequence, not a string");
+        }
         if (!PySequence_Check(params)) {
+            // CUR-001: fail with an exception instead of returning NULL silently
+            return anpRaiseExceptionFromString(anpProgrammingErrorException,
+                "callproc parameters must be a sequence");
+        }
+        paramCount = PySequence_Size(params);
+        if (paramCount < 0) {
             return NULL;
         }
-        paramCnt = PySequence_Size(params);
     }
 
-    const char* sql_format = "begin %s(%s); end;";
-    char paramListStr[PROCEDURE_PARAM_LIST_BUFFER_SIZE] = "";
-    for (uint32_t i = 0; i < paramCnt; i++) {
-        if (i == 0) {
-            strcat(paramListStr, "?");
-            continue;
-        }
-        strcat(paramListStr, ",?");
+    // CUR-003: build "?,?,..." into an exactly sized heap buffer (no strcat overflow)
+    size_t plistLen = (paramCount == 0) ? 0 : (size_t)(1 + (paramCount - 1) * 2);
+    char* paramListStr = (char*)PyMem_Malloc(plistLen + 1);
+    if (paramListStr == NULL) {
+        return PyErr_NoMemory();
     }
+    char* w = paramListStr;
+    for (Py_ssize_t i = 0; i < paramCount; i++) {
+        if (i > 0) *w++ = ',';
+        *w++ = '?';
+    }
+    *w = '\0';
 
-    char sql[PROCEDURE_SQL_BUFFER_SIZE] = "";
-    sprintf(sql, sql_format, procName, paramListStr);
+    // CUR-004: build SQL with a precisely sized buffer + snprintf
+    size_t procLen = strlen(procName);
+    if (procLen > SIZE_MAX - 15 - plistLen) {
+        PyMem_Free(paramListStr);
+        return anpRaiseExceptionFromString(anpProgrammingErrorException, "callproc procedure name too long");
+    }
+    size_t needed = 14 + procLen + plistLen + 1;
+    char* sql = (char*)PyMem_Malloc(needed);
+    if (sql == NULL) {
+        PyMem_Free(paramListStr);
+        return PyErr_NoMemory();
+    }
+    int written = snprintf(sql, needed, "begin %s(%s); end;", procName, paramListStr);
+    PyMem_Free(paramListStr);
+    if (written < 0 || (size_t)written >= needed) {
+        PyMem_Free(sql);
+        return anpRaiseExceptionFromString(anpProgrammingErrorException, "callproc SQL too long");
+    }
 
     PyObject* argsTuple = PyTuple_New(2);
     if (!argsTuple) {
+        PyMem_Free(sql);
         return anpRaiseAndReturnNullException();
     }
-    PyTuple_SetItem(argsTuple, 0, PyUnicode_FromString(sql));
+    PyObject* unicode = PyUnicode_FromString(sql);
+    PyMem_Free(sql);
+    if (unicode == NULL) {
+        Py_DECREF(argsTuple);
+        return NULL;
+    }
+    PyTuple_SET_ITEM(argsTuple, 0, unicode);
     Py_XINCREF(params);
-    PyTuple_SetItem(argsTuple, 1, params);
+    PyTuple_SET_ITEM(argsTuple, 1, params);
     if (!anpCursorExecute(cursor, argsTuple, NULL)) {
         Py_DECREF(argsTuple);
         return NULL;
@@ -1396,8 +1550,14 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
     for (uint32_t i = 0; i < size; i++) {
         bindVar = (AnpVar*)PyList_GET_ITEM(cursor->bindVariables, i);
         value = anpVarGetSingleValue(bindVar->connection->hConn, bindVar, 0);
+        // CUR-005: guard against a NULL value before appending
+        if (value == NULL) {
+            Py_DECREF(result);
+            return NULL;
+        }
         if (PyList_Append(result, value)) {
             Py_DECREF(value);
+            Py_DECREF(result);
             return NULL;
         }
         Py_DECREF(value);
@@ -1405,7 +1565,30 @@ static PyObject* anpCursorCallProc(AnpCursor* cursor, PyObject* args)
     return result;
 }
 
+static PyObject* anpCursorExecuteManyInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs);
+
 static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
+{
+    PyObject* result;
+    if (cursor->busy) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "cursor is already executing");
+        return NULL;
+    }
+    cursor->busy = 1;
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(cursor->connection->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    result = anpCursorExecuteManyInner(cursor, args, keywordArgs);
+    if (cursor->connection != NULL && cursor->connection->lock != NULL) {
+        PyThread_release_lock(cursor->connection->lock);
+    }
+    cursor->busy = 0;
+    return result;
+}
+
+static PyObject* anpCursorExecuteManyInner(AnpCursor* cursor, PyObject* args, PyObject* keywordArgs)
 {
     PyObject *sqlStr;
     PyObject *execArgs;
@@ -1428,6 +1611,14 @@ static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObjec
 
     if (!anpCursorIsOpen(cursor)) {
         return NULL;
+    }
+
+    if (PyList_GET_SIZE(execArgs) == 0) {
+        /* VAR-018: empty parameter sequence is a legal no-op (match Oracle).
+         * Note executemany(sql, [[]]) still has one row and follows the
+         * normal path. */
+        cursor->rowCount = 0;
+        Py_RETURN_NONE;
     }
 
     if (anpCursorValidateBatchBindTypes(execArgs) < 0) {
@@ -1463,7 +1654,7 @@ static PyObject* anpCursorExecuteMany(AnpCursor* cursor, PyObject* args, PyObjec
     }
 
     if (yapiSetStmtAttr(cursor->hStmt, YAPI_ATTR_PARAMSET_SIZE, &paramRowCnt, sizeof(uint32_t)) != YAPI_SUCCESS) {
-        return NULL;
+        return anpRaiseAndReturnNullException();  /* F-3 */
     }
 
     if (anpCursorPerformBind(cursor) != YAPI_SUCCESS) {
@@ -1662,7 +1853,7 @@ static PyObject *yaspyCursor_contextManagerExit(AnpCursor *cursor,
 }
 
 static PyMethodDef anpMethods[] = {
-        {"callproc",     (PyCFunction) anpCursorCallProc,    METH_VARARGS  | METH_KEYWORDS },
+        {"callproc",     (PyCFunction) anpCursorCallProc,    METH_VARARGS  },
         {"close",        (PyCFunction) anpCursorClose,       METH_NOARGS},
         {"execute",      (PyCFunction) anpCursorExecute,     METH_VARARGS | METH_KEYWORDS},
         {"executemany",  (PyCFunction) anpCursorExecuteMany, METH_VARARGS | METH_KEYWORDS },
@@ -1670,7 +1861,7 @@ static PyMethodDef anpMethods[] = {
         {"fetchmany",    (PyCFunction) anpCursorFetchMany,   METH_VARARGS | METH_KEYWORDS },
         {"fetchall",     (PyCFunction) anpCursorFetchAll,    METH_NOARGS },
         {"nextset",      (PyCFunction) anpCursorNextSet,     METH_NOARGS},
-        {"setinputsizes", (PyCFunction) anpCursorSetInputSizes, METH_VARARGS | METH_KEYWORDS },
+        {"setinputsizes", (PyCFunction) anpCursorSetInputSizes, METH_VARARGS },
         {"setoutputsize", (PyCFunction) anpCursorSetOutputSize, METH_VARARGS },
         {"var",          (PyCFunction)yaspyCursorVar, METH_VARARGS | METH_KEYWORDS},
         { "__enter__",   (PyCFunction) yaspyCursor_contextManagerEnter, METH_NOARGS },
@@ -1680,7 +1871,7 @@ static PyMethodDef anpMethods[] = {
 
 static PyMemberDef anpMembers[] = {
         {"arraysize", T_UINT,      offsetof(AnpCursor, arraySize), 0},
-        {"rowcount",  T_ULONGLONG, offsetof(AnpCursor, rowCount), READONLY},
+        {"rowcount",  T_LONGLONG, offsetof(AnpCursor, rowCount), READONLY},
         {NULL}
 };
 

@@ -13,6 +13,9 @@ typedef struct {
     YapiConnectPool *hConnPool;
     PyObject *username;
     PyObject *dsn;
+    /* CP-002: strong reference to the owning SessionPool so its Python object
+     * outlives outstanding acquired connections (released on free). */
+    PyObject *pool;
 
     bool autocommit;
     bool closeWithRollback;
@@ -20,6 +23,11 @@ typedef struct {
     AnpNumberAs numberAs;
     /* Intrusive list of open cursors (not a Python ref; broken on close/free). */
     struct StAnpCursor *openCursors;
+    /* GIL-002/003: serialize real round-trips on this connection (execute,
+     * commit, rollback, close, pool release). */
+    PyThread_type_lock lock;
+    /* INFRA-001: weakref support. */
+    PyObject* weakreflist;
 } AnpConnection;
 
 YapiResult anpRegistConnection(PyObject* module);

@@ -2,11 +2,20 @@
 #include "anp_exception.h"
 #include "anp_cursor.h"
 #include "anp_number_as.h"
+#include "anp_session_pool.h"
 #include "structmember.h"
 
 PyObject* anpNewConnection(PyTypeObject* type, PyObject* args, PyObject* keywordArgs)
 {
-    return type->tp_alloc(type, 0);
+    AnpConnection* conn = (AnpConnection*)type->tp_alloc(type, 0);
+    if (conn != NULL) {
+        conn->lock = PyThread_allocate_lock();
+        if (conn->lock == NULL) {
+            Py_DECREF((PyObject*)conn);
+            return NULL;
+        }
+    }
+    return (PyObject*)conn;
 }
 
 void anpConnectionRegisterCursor(AnpConnection *conn, AnpCursor *cursor)
@@ -58,8 +67,25 @@ void anpConnectionInvalidateCursors(AnpConnection *conn)
     }
 }
 
+static int anpConnectionTraverse(AnpConnection* conn, visitproc visit, void* arg)
+{
+    Py_VISIT(conn->username);
+    Py_VISIT(conn->dsn);
+    Py_VISIT(conn->pool);
+    return 0;
+}
+
+static int anpConnectionClear(AnpConnection* conn)
+{
+    Py_CLEAR(conn->username);
+    Py_CLEAR(conn->dsn);
+    Py_CLEAR(conn->pool);
+    return 0;
+}
+
 static void anpFreeConnection(AnpConnection *conn)
 {
+    PyObject_GC_UnTrack(conn);  /* INFRA-001: untrack before field access */
     if (conn->hConn != NULL) {
         anpConnectionInvalidateCursors(conn);
         if (conn->closeWithRollback && !conn->autocommit) {
@@ -78,8 +104,14 @@ static void anpFreeConnection(AnpConnection *conn)
         }
         conn->hConn = NULL;
     }
+    anpSessionPoolUntrackConnection((PyObject*)conn);
+    Py_CLEAR(conn->pool);
     Py_CLEAR(conn->username);
     Py_CLEAR(conn->dsn);
+    if (conn->lock != NULL) {
+        PyThread_free_lock(conn->lock);
+        conn->lock = NULL;
+    }
     Py_TYPE(conn)->tp_free((PyObject*) conn);
 }
 
@@ -108,7 +140,12 @@ static PyObject* anpReprConnection(AnpConnection* connection)
     }
     
     PyObject* format = PyUnicode_FromString("%s.%s to %s@%s");
-    PyObject* result = PyUnicode_Format(format, PyTuple_Pack(4, module, name, connection->username, connection->dsn));
+    PyObject* user = connection->username ? connection->username : Py_None;
+    PyObject* dsn = connection->dsn ? connection->dsn : Py_None;
+    PyObject* tuple = PyTuple_Pack(4, module, name, user, dsn);
+    PyObject* result = tuple ? PyUnicode_Format(format, tuple) : NULL;
+    Py_XDECREF(tuple);
+    Py_DECREF(format);  /* LEAK-002: release format + tuple */
 
     Py_DECREF(module);
     Py_DECREF(name);
@@ -150,6 +187,12 @@ static int anpConnectionSplitComponent(PyObject *sourceObj, const char *splitStr
 static int anpConnectionInit(AnpConnection *conn, PyObject *args,
                              PyObject *keywordArgs)
 {
+    /* LIF-001: reject repeated __init__ (would leak the previous session). */
+    if (conn->hConn != NULL) {
+        anpRaiseExceptionFromString(anpInterfaceErrorException, "already connected");
+        return -1;
+    }
+
     PyObject *dsnObj, *userObj, *passwordObj, *numberAsObj;
     int closeWithRollback = 0;
     PyObject *useNativeTypeObj = Py_False;
@@ -172,7 +215,7 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
         return -1;
     }
 
-    if (yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
+    if (anpEnv == NULL && yapiAllocEnv(&anpEnv) != YAPI_SUCCESS) {
         return anpRaiseAndReturnIntException();
     }
 
@@ -211,8 +254,29 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
     const char *dsn = PyUnicode_AsUTF8(conn->dsn);
     const char *user = PyUnicode_AsUTF8(conn->username);
     const char *password = PyUnicode_AsUTF8(passwordObj);
+    /* CP-005: reject a non-str dsn/user/password (PyUnicode_AsUTF8 returned NULL
+     * with a TypeError pending) instead of calling strlen(NULL). */
+    if (!dsn || !user || !password) {
+        Py_XDECREF(passwordObj);
+        return -1;
+    }
+
+    // NATIVE-003 positive bound: reject oversized params before yapiConnect's int16 narrowing.
+    size_t dsnLen = strlen(dsn);
+    size_t userLen = strlen(user);
+    size_t passwordLen = strlen(password);
+    if (dsnLen > INT16_MAX || userLen > INT16_MAX || passwordLen > INT16_MAX) {
+        const char* field = (dsnLen > INT16_MAX) ? "dsn" : ((userLen > INT16_MAX) ? "user" : "password");
+        size_t over = (dsnLen > INT16_MAX) ? dsnLen : ((userLen > INT16_MAX) ? userLen : passwordLen);
+        char msg[128];
+        snprintf(msg, sizeof(msg), "%s length %zu exceeds the limit 32767", field, over);
+        anpRaiseExceptionFromString(anpProgrammingErrorException, msg);
+        Py_XDECREF(passwordObj);
+        return -1;
+    }
+
     Py_BEGIN_ALLOW_THREADS
-        res = yapiConnect(anpEnv, dsn, strlen(dsn), user, strlen(user), password, strlen(password), &conn->hConn);
+        res = yapiConnect(anpEnv, dsn, dsnLen, user, userLen, password, passwordLen, &conn->hConn);
     Py_END_ALLOW_THREADS
 
     Py_XDECREF(passwordObj);
@@ -229,7 +293,23 @@ static int anpConnectionInit(AnpConnection *conn, PyObject *args,
     return 0;
 }
 
+static PyObject *anpConnectionCloseInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
+{
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionCloseInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionCloseInner(AnpConnection *conn, PyObject *args)
 {
     if (!anpConnectionIsConnected(conn)) {
         return NULL;
@@ -248,9 +328,18 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
             }
         }
         if (conn->hConnPool != NULL) {
+            YapiResult giveBackResult;
             Py_BEGIN_ALLOW_THREADS
-            yapiConnectionGiveBack(conn->hConn);
+            giveBackResult = yapiConnectionGiveBack(conn->hConn);
             Py_END_ALLOW_THREADS
+            if (giveBackResult != YAPI_SUCCESS) {
+                char msg[128];
+                snprintf(msg, sizeof(msg),
+                         "connection give-back failed (error code %d)", (int)giveBackResult);
+                anpSessionPoolUntrackConnection((PyObject*)conn);
+                conn->hConn = NULL;  /* CP-012: invalidated; never give back twice */
+                return anpRaiseExceptionFromString(anpDatabaseErrorException, msg);
+            }
         } else {
             Py_BEGIN_ALLOW_THREADS
             yapiDisconnect(conn->hConn);
@@ -258,14 +347,33 @@ static PyObject *anpConnectionClose(AnpConnection *conn, PyObject *args)
         }
         conn->hConn = NULL;
     }
+    anpSessionPoolUntrackConnection((PyObject*)conn);
     Py_RETURN_NONE;
 }
 
+static PyObject *anpConnectionCommitInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
 {
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionCommitInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionCommitInner(AnpConnection *conn, PyObject *args)
+{
     YapiResult ret;
-    if (!anpConnectionIsConnected(conn)) {
-        return anpRaiseAndReturnNullException();
+    if (conn->hConn == NULL) {
+        /* R1: cx_Oracle asserts DatabaseError for commit/rollback after close. */
+        anpRaiseExceptionFromString(anpDatabaseErrorException, "not connected");
+        return NULL;
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot commit when autocommit is enabled.");
@@ -280,11 +388,29 @@ static PyObject *anpConnectionCommit(AnpConnection *conn, PyObject *args)
     Py_RETURN_NONE;
 }
 
+static PyObject *anpConnectionRollbackInner(AnpConnection *conn, PyObject *args);
+
 static PyObject *anpConnectionRollback(AnpConnection *conn, PyObject *args)
 {
+    if (conn->lock != NULL) {
+        Py_BEGIN_ALLOW_THREADS
+        PyThread_acquire_lock(conn->lock, 1);  /* release GIL while waiting */
+        Py_END_ALLOW_THREADS
+    }
+    PyObject* r = anpConnectionRollbackInner(conn, args);
+    if (conn->lock != NULL) {
+        PyThread_release_lock(conn->lock);
+    }
+    return r;
+}
+
+static PyObject *anpConnectionRollbackInner(AnpConnection *conn, PyObject *args)
+{
     YapiResult ret;
-    if (!anpConnectionIsConnected(conn)) {
-        return anpRaiseAndReturnNullException();
+    if (conn->hConn == NULL) {
+        /* R1: cx_Oracle asserts DatabaseError for commit/rollback after close. */
+        anpRaiseExceptionFromString(anpDatabaseErrorException, "not connected");
+        return NULL;
     }
     if (conn->autocommit) {
         return anpRaiseExceptionFromString(anpNotSupportedException, "Cannot rollback when autocommit is enabled.");
@@ -340,6 +466,9 @@ bool anpConnectionIsConnected(AnpConnection *conn)
 
 static PyObject *anpGetAutoCommit(AnpConnection *conn, void *unused)
 {
+    if (!anpConnectionIsConnected(conn)) {
+        return NULL;  /* CP-004 */
+    }
     int32_t len;
     if (yapiGetConnAttr(conn->hConn, YAPI_ATTR_AUTOCOMMIT, &conn->autocommit, sizeof(conn->autocommit), &len) !=
         YAPI_SUCCESS) {
@@ -356,13 +485,15 @@ static PyObject *anpGetAutoCommit(AnpConnection *conn, void *unused)
 
 static int anpSetAutoCommit(AnpConnection *conn, PyObject *value, void *closure)
 {
+    if (!anpConnectionIsConnected(conn)) {
+        return -1;  /* CP-004 */
+    }
     if (!PyBool_Check(value)) {
         PyErr_SetString(PyExc_TypeError,
                         "The autocommit attribute value must be a bool");
         return -1;
     }
     conn->autocommit =  (value == Py_True);
-    Py_INCREF(value);
     int32_t aCommit = conn->autocommit;
     if (yapiSetConnAttr(conn->hConn, YAPI_ATTR_AUTOCOMMIT, &aCommit, sizeof(aCommit)) != YAPI_SUCCESS) {
         return anpRaiseAndReturnIntException();
@@ -447,7 +578,10 @@ PyTypeObject anchorPyTypeConnection = {
         .tp_basicsize = sizeof(AnpConnection),
         .tp_dealloc = (destructor) anpFreeConnection,
         .tp_repr = (reprfunc) anpReprConnection,
-        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE,
+        .tp_flags = Py_TPFLAGS_DEFAULT | Py_TPFLAGS_BASETYPE | Py_TPFLAGS_HAVE_GC,  /* INFRA-001 */
+        .tp_traverse = (traverseproc) anpConnectionTraverse,
+        .tp_clear = (inquiry) anpConnectionClear,
+        .tp_weaklistoffset = offsetof(AnpConnection, weakreflist),
         .tp_methods = anpMethods,
         .tp_members = anpMembers,
         .tp_getset = anpCalcMembers,
